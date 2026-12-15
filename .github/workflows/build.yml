@@ -14,17 +14,27 @@ jobs:
     steps:
       - uses: actions/checkout@v2
 
-      - name: Install latest Rust stable toolchain
+      # wasm32-wasip3 is nightly-only; rust-toolchain.toml pins the channel
+      # and targets, rustup installs them on first use.
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: nightly-2026-12-06
           default: true
           components: clippy, rustfmt
+
+      - name: Install wac
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: wac-cli
 
       - name: Install Just
         uses: baptiste0928/cargo-install@v3
         with:
           crate: just
-      
-      - name: Just
-        run: just
+
+      - name: Host tests
+        run: just test
+
+      - name: Build + compose the p3 component
+        run: just compose release

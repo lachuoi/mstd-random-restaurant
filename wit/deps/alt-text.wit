@@ -1,0 +1,16 @@
+package lachuoi:alt-text@0.1.0;
+
+interface alt {
+    variant error {
+        empty-image,
+        unsupported-format,
+        too-large,
+        request-failed(string),
+        no-content(string),
+    }
+
+    // provider: "synthetic" (default when empty) | "gemini"
+    generate: async func(image: list<u8>, mime: string, provider: string, lang: string, tone: string) -> result<string, error>;
+
+    generate-from-url: async func(url: string, provider: string, lang: string, tone: string) -> result<string, error>;
+}

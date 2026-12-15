@@ -1,32 +1,30 @@
-# Stage 1: Build the WASM component
-FROM --platform=$BUILDPLATFORM rust:latest AS builder
+# Stage 1: build the bot and compose it with the image-alt-text p3 component.
+FROM rust:latest AS builder
 
-# Install build dependencies
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# WASI preview 3 is nightly-only; `rust-toolchain.toml` pins the channel and
+# targets, and rustup installs them on first use.
+RUN rustup toolchain install nightly-2026-12-06 \
+    --profile minimal \
+    --component rustfmt \
+    --target wasm32-wasip3 --target x86_64-unknown-linux-gnu
 
-# Set up the target
-RUN rustup target add wasm32-wasip2
-
-# Install cargo-component
-RUN cargo install cargo-component --locked
+# wac links the bot with the alt-text component; just drives the recipes.
+RUN cargo install wac-cli --locked && cargo install just --locked
 
 WORKDIR /usr/src/app
 COPY . .
 
-# Build the release binary
-RUN cargo component build --release --target wasm32-wasip2
+RUN just compose release
 
-RUN chmod +x /usr/src/app/target/wasm32-wasip2/release/mstd-random-restaurant.wasm
+# Stage 2: run the composed component on wasmtime (>=48 for -S p3).
+FROM alpine:edge
 
-# Stage 2: Create the WASM OCI image
-FROM scratch
+RUN apk add --no-cache wasmtime ca-certificates
 
-# Copy the built WASM component to the root
-COPY --from=builder /usr/src/app/target/wasm32-wasip2/release/mstd-random-restaurant.wasm /mstd-random-restaurant.wasm
+COPY --from=builder /usr/src/app/dist/mstd-random-restaurant.wasm /mstd-random-restaurant.wasm
 
-# Set the entrypoint to the WASM file.
-ENTRYPOINT ["/mstd-random-restaurant.wasm"]
+ENTRYPOINT ["wasmtime", "run", \
+    "-S", "p3", "-S", "http", \
+    "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", \
+    "-S", "inherit-env=y", \
+    "/mstd-random-restaurant.wasm"]
