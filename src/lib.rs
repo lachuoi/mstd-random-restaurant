@@ -290,6 +290,12 @@ async fn search_nearby(r: &mut Place) -> Result<()> {
     Ok(())
 }
 
+// Google Place Details currently returns at most 10 photo references; keep
+// this as the ceiling in case that limit grows.
+const MAX_PHOTO_REFS: usize = 20;
+// Mastodon allows at most 4 media attachments per status.
+const MAX_PHOTOS_PER_POST: usize = 4;
+
 async fn get_place_details(r: &mut Place) -> Result<(), MyError> {
     let api_key = env::var("GOOGLE_API_KEY").expect("GOOGLE_API_KEY not set");
 
@@ -323,10 +329,17 @@ async fn get_place_details(r: &mut Place) -> Result<(), MyError> {
         return Err(MyError::NoImageFromGoogle);
     }
 
-    // Limit to 4 photos for Mastodon
-    let n = r.photo_references.len().min(4);
-    for i in 0..n {
-        let photo_ref = &r.photo_references[i];
+    // Keep at most 20 photo references fetched from Google.
+    r.photo_references.truncate(MAX_PHOTO_REFS);
+
+    // Pick 4 photos at random for Mastodon's attachment limit.
+    let n = r.photo_references.len().min(MAX_PHOTOS_PER_POST);
+    let selected: Vec<String> = r
+        .photo_references
+        .sample(&mut rand::rng(), n)
+        .cloned()
+        .collect();
+    for (i, photo_ref) in selected.iter().enumerate() {
         let url = format!(
             "https://maps.googleapis.com/maps/api/place/photo?maxwidth=800&photoreference={}&key={}",
             photo_ref, api_key
