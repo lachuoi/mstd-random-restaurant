@@ -61,6 +61,7 @@ The project uses `just` as a task runner:
 -   `just compose [debug|release]`: Build the bot and `wac plug` it with the alt-text and place-random components → `dist/mstd-random-restaurant.wasm`.
 -   `just run [debug|release]`: Compose, then run on `wasmtime -S p3 -S http`.
 -   `just test`: Host-side unit tests.
+-   `just release <version>`: Tag and push a release (e.g. `just release 0.0.5`); GitHub Actions builds and uploads the wasm + checksum assets.
 -   `just clean`: Remove build artifacts.
 
 ### How the composition works

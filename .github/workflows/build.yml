@@ -25,11 +25,17 @@ jobs:
 
       - name: Install wac
         uses: baptiste0928/cargo-install@v3
+        env:
+          # rust-toolchain.toml pins the project to a nightly toolchain, which
+          # rejects the rustc_attrs used by wac-cli's older dependencies.
+          RUSTUP_TOOLCHAIN: stable
         with:
           crate: wac-cli
 
       - name: Install Just
         uses: baptiste0928/cargo-install@v3
+        env:
+          RUSTUP_TOOLCHAIN: stable
         with:
           crate: just
 

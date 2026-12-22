@@ -6,6 +6,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   assets:
     name: Build and release assets
@@ -25,11 +28,17 @@ jobs:
 
       - name: Install wac
         uses: baptiste0928/cargo-install@v3
+        env:
+          # rust-toolchain.toml pins the project to a nightly toolchain, which
+          # rejects the rustc_attrs used by wac-cli's older dependencies.
+          RUSTUP_TOOLCHAIN: stable
         with:
           crate: wac-cli
 
       - name: Install Just
         uses: baptiste0928/cargo-install@v3
+        env:
+          RUSTUP_TOOLCHAIN: stable
         with:
           crate: just
 
@@ -41,12 +50,10 @@ jobs:
           sha256sum dist/mstd-random-restaurant.wasm > checksums-${{ env.RELEASE_VERSION }}.txt
 
       - name: Create release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
             dist/mstd-random-restaurant.wasm
             checksums-${{ env.RELEASE_VERSION }}.txt
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}

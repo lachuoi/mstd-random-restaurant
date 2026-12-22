@@ -80,3 +80,32 @@ run mode="debug": (compose mode)
 
 # Run the project in release mode
 run-release: (run "release")
+
+# Tag and push a release; GitHub Actions builds and uploads the wasm files.
+# Usage: just release 0.0.5
+release version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    raw={{ quote(version) }}
+    version="${raw#v}"
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+      echo "error: expected a version like 0.0.5, got: ${raw}" >&2
+      exit 1
+    fi
+    tag="v${version}"
+
+    if [[ -n "$(git status --porcelain)" ]]; then
+      echo "error: working tree is dirty; commit changes first" >&2
+      exit 1
+    fi
+
+    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+      echo "error: tag ${tag} already exists" >&2
+      exit 1
+    fi
+
+    git tag -a "$tag" -m "$tag"
+    git push origin "$tag"
+    echo "Pushed ${tag}. GitHub Actions will publish the release:"
+    echo "  https://github.com/lachuoi/mstd-random-restaurant/releases/tag/${tag}"
