@@ -9,6 +9,7 @@
 mod wasi_http;
 
 use anyhow::Result;
+use base64::Engine as _;
 use rand::seq::IndexedRandom;
 use serde_json::{Value, json};
 use std::env;
@@ -25,6 +26,8 @@ struct Place {
     place_id: String,
     address: String,
     rating: f64,
+    ratings_total: u64,
+    types: Vec<String>,
     photo_references: Vec<String>,
     pics_data: Vec<Vec<u8>>,
     pics_alt_texts: Vec<String>,
@@ -277,6 +280,16 @@ async fn search_nearby(r: &mut Place) -> Result<()> {
     r.place_id = p["place_id"].as_str().unwrap_or_default().to_string();
     r.name = p["name"].as_str().unwrap_or_default().to_string();
     r.rating = p["rating"].as_f64().unwrap_or(0.0);
+    r.ratings_total = p["user_ratings_total"].as_u64().unwrap_or(0);
+    r.types = p["types"]
+        .as_array()
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     r.address = p["vicinity"].as_str().unwrap_or_default().to_string();
 
     if let Some(photos) = p["photos"].as_array() {
@@ -290,9 +303,8 @@ async fn search_nearby(r: &mut Place) -> Result<()> {
     Ok(())
 }
 
-// Google Place Details currently returns at most 10 photo references; keep
-// this as the ceiling in case that limit grows.
-const MAX_PHOTO_REFS: usize = 20;
+// Google Place Details returns at most 10 photo references.
+const MAX_PHOTO_REFS: usize = 10;
 // Mastodon allows at most 4 media attachments per status.
 const MAX_PHOTOS_PER_POST: usize = 4;
 
@@ -329,17 +341,14 @@ async fn get_place_details(r: &mut Place) -> Result<(), MyError> {
         return Err(MyError::NoImageFromGoogle);
     }
 
-    // Keep at most 20 photo references fetched from Google.
+    // Keep at most 10 photo references fetched from Google.
     r.photo_references.truncate(MAX_PHOTO_REFS);
 
-    // Pick 4 photos at random for Mastodon's attachment limit.
-    let n = r.photo_references.len().min(MAX_PHOTOS_PER_POST);
-    let selected: Vec<String> = r
-        .photo_references
-        .sample(&mut rand::rng(), n)
-        .cloned()
-        .collect();
-    for (i, photo_ref) in selected.iter().enumerate() {
+    // Download every photo so the LLM can pick the ones that best fit the
+    // restaurant and its location.
+    r.pics_data.clear();
+    let n = r.photo_references.len();
+    for (i, photo_ref) in r.photo_references.iter().enumerate() {
         let url = format!(
             "https://maps.googleapis.com/maps/api/place/photo?maxwidth=800&photoreference={}&key={}",
             photo_ref, api_key
@@ -352,6 +361,300 @@ async fn get_place_details(r: &mut Place) -> Result<(), MyError> {
     }
 
     Ok(())
+}
+
+const DEFAULT_SYNTHETIC_API_URL: &str =
+    "https://api.synthetic.new/openai/v1/chat/completions";
+const DEFAULT_SYNTHETIC_MODEL: &str = "syn:small:vision";
+const DEFAULT_GEMINI_API_URI: &str = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+
+/// Normalize `ALT_TEXT_PROVIDER` to the provider family understood by the
+/// linked `image-alt-text` component (Synthetic by default).
+fn normalize_provider(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "synthetic" | "syn" => "synthetic",
+        "gemini" | "google" | "google-gemini" => "gemini",
+        _ => "unknown",
+    }
+}
+
+/// Ask the LLM to rank the downloaded photos and keep only the best
+/// `MAX_PHOTOS_PER_POST` (Mastodon's attachment limit). Falls back to the
+/// first photos in Google's order when the LLM is unavailable or replies
+/// with something unparseable.
+async fn select_best_photos(r: &mut Place) {
+    if r.pics_data.len() <= MAX_PHOTOS_PER_POST {
+        return;
+    }
+
+    let indices = match ask_llm_for_best_photos(r).await {
+        Ok(indices) => indices,
+        Err(e) => {
+            eprintln!(
+                "Warning: photo selection failed: {:?}; keeping the first {} photos",
+                e, MAX_PHOTOS_PER_POST
+            );
+            (0..MAX_PHOTOS_PER_POST).collect()
+        }
+    };
+
+    let mut pics_data = Vec::with_capacity(indices.len());
+    let mut photo_references = Vec::with_capacity(indices.len());
+    for i in &indices {
+        pics_data.push(r.pics_data[*i].clone());
+        if let Some(photo_ref) = r.photo_references.get(*i) {
+            photo_references.push(photo_ref.clone());
+        }
+    }
+    r.pics_data = pics_data;
+    r.photo_references = photo_references;
+}
+
+async fn ask_llm_for_best_photos(r: &Place) -> Result<Vec<usize>> {
+    let provider = env::var("ALT_TEXT_PROVIDER")
+        .unwrap_or_else(|_| "synthetic".to_string());
+    let prompt = photo_selection_prompt(r, r.pics_data.len());
+
+    let text = match normalize_provider(&provider) {
+        "synthetic" => ask_synthetic(&prompt, &r.pics_data).await?,
+        "gemini" => ask_gemini(&prompt, &r.pics_data).await?,
+        _ => {
+            return Err(anyhow::anyhow!(
+                "unsupported ALT_TEXT_PROVIDER: {}",
+                provider
+            ));
+        }
+    };
+    let indices =
+        parse_photo_indices(&text, r.pics_data.len(), MAX_PHOTOS_PER_POST);
+    println!(
+        "LLM picked photo indices: {:?} (reply: {})",
+        indices,
+        text.trim()
+    );
+    Ok(indices)
+}
+
+async fn ask_synthetic(prompt: &str, images: &[Vec<u8>]) -> Result<String> {
+    let api_key = env::var("SYNTHETIC_API_KEY")
+        .map_err(|_| anyhow::anyhow!("SYNTHETIC_API_KEY not set"))?;
+    let api_url = env::var("SYNTHETIC_API_URL")
+        .unwrap_or_else(|_| DEFAULT_SYNTHETIC_API_URL.to_string());
+
+    let mut content = vec![json!({ "type": "text", "text": prompt })];
+    for data in images {
+        content.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(data)
+                ),
+            },
+        }));
+    }
+
+    let body = json!({
+        "model": DEFAULT_SYNTHETIC_MODEL,
+        // Reasoning models need headroom before emitting the final answer.
+        "max_tokens": 2048,
+        "temperature": 0.4,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You help pick the most representative photos for a social media post. Reply only with JSON.",
+            },
+            { "role": "user", "content": content },
+        ],
+    });
+    let body = serde_json::to_vec(&body)?;
+    let headers = vec![
+        (
+            "Content-Type".to_string(),
+            "application/json".to_string().into_bytes(),
+        ),
+        (
+            "Authorization".to_string(),
+            format!("Bearer {}", api_key).into_bytes(),
+        ),
+    ];
+
+    println!(
+        "Asking {} to pick the best {} of {} photos...",
+        DEFAULT_SYNTHETIC_MODEL,
+        MAX_PHOTOS_PER_POST,
+        images.len()
+    );
+    let resp_body =
+        http_request(Method::Post, &api_url, headers, Some(body)).await?;
+    let resp: Value = serde_json::from_slice(&resp_body)?;
+    openai_response_text(&resp)
+}
+
+async fn ask_gemini(prompt: &str, images: &[Vec<u8>]) -> Result<String> {
+    let api_key = env::var("GEMINI_API_KEY")
+        .map_err(|_| anyhow::anyhow!("GEMINI_API_KEY not set"))?;
+    let api_uri = env::var("GEMINI_API_KEY_API_URI")
+        .unwrap_or_else(|_| DEFAULT_GEMINI_API_URI.to_string());
+
+    let mut parts = vec![json!({ "text": prompt })];
+    for data in images {
+        parts.push(json!({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": base64::engine::general_purpose::STANDARD.encode(data),
+            }
+        }));
+    }
+
+    let body = json!({
+        "contents": [{ "parts": parts }],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
+    });
+    let body = serde_json::to_vec(&body)?;
+    let headers = vec![
+        (
+            "Content-Type".to_string(),
+            "application/json".to_string().into_bytes(),
+        ),
+        ("x-goog-api-key".to_string(), api_key.into_bytes()),
+    ];
+
+    println!(
+        "Asking Gemini to pick the best {} of {} photos...",
+        MAX_PHOTOS_PER_POST,
+        images.len()
+    );
+    let resp_body =
+        http_request(Method::Post, &api_uri, headers, Some(body)).await?;
+    let resp: Value = serde_json::from_slice(&resp_body)?;
+    gemini_response_text(&resp)
+}
+
+fn openai_response_text(resp: &Value) -> Result<String> {
+    if !resp["error"].is_null() {
+        return Err(anyhow::anyhow!("LLM error: {}", resp["error"]));
+    }
+    let message = &resp["choices"][0]["message"];
+    let text = match &message["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+    if text.trim().is_empty() {
+        return Err(anyhow::anyhow!(
+            "LLM returned no content (finish_reason: {})",
+            resp["choices"][0]["finish_reason"]
+        ));
+    }
+    Ok(text)
+}
+
+fn photo_selection_prompt(r: &Place, photo_count: usize) -> String {
+    let mut info = format!(
+        "- Name: {}\n- Address: {}\n- Rating: {:.1}/5",
+        r.name, r.address, r.rating
+    );
+    if r.ratings_total > 0 {
+        info.push_str(&format!(" ({} ratings)", r.ratings_total));
+    }
+    info.push_str(&format!("\n- Coordinates: {:.6}, {:.6}", r.lat, r.lng));
+    if !r.types.is_empty() {
+        info.push_str(&format!("\n- Place types: {}", r.types.join(", ")));
+    }
+
+    format!(
+        "You are choosing the photos for a Mastodon post about the restaurant \
+         described below.\n\n{info}\n\nThe {photo_count} candidate photos are \
+         attached in order, numbered 0 to {}.\nChoose the {want} photos that \
+         best fit this restaurant and its location: prefer clear photos that \
+         show the storefront or signage, the interior, the food, or the \
+         surroundings; skip blurry, duplicated, or unrelated images.\nReply \
+         with ONLY a JSON array of the {want} zero-based indices, best first, \
+         e.g. [2, 0, 5, 7].",
+        photo_count - 1,
+        want = MAX_PHOTOS_PER_POST,
+    )
+}
+
+fn gemini_response_text(resp: &Value) -> Result<String> {
+    let parts = resp["candidates"][0]["content"]["parts"]
+        .as_array()
+        .ok_or_else(|| {
+            anyhow::anyhow!("Gemini response has no content parts: {}", resp)
+        })?;
+    let text: String = parts
+        .iter()
+        .filter(|p| p["thought"].as_bool() != Some(true))
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    if text.trim().is_empty() {
+        return Err(anyhow::anyhow!("Gemini returned an empty response"));
+    }
+    Ok(text)
+}
+
+/// Parse the LLM's reply into up to `want` unique, in-range photo indices,
+/// keeping the LLM's ranking order. Invalid entries are skipped and any
+/// shortfall is filled with the lowest unused indices.
+fn parse_photo_indices(text: &str, n: usize, want: usize) -> Vec<usize> {
+    let target = n.min(want);
+    let mut picked: Vec<usize> = Vec::with_capacity(target);
+
+    let json_part = text.find('[').and_then(|start| {
+        text[start..]
+            .rfind(']')
+            .map(|end| &text[start..=start + end])
+    });
+    let candidates: Vec<i64> = json_part
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| extract_integers(text));
+
+    for i in candidates {
+        if i >= 0 && (i as usize) < n && !picked.contains(&(i as usize)) {
+            picked.push(i as usize);
+            if picked.len() == target {
+                break;
+            }
+        }
+    }
+    for i in 0..n {
+        if picked.len() == target {
+            break;
+        }
+        if !picked.contains(&i) {
+            picked.push(i);
+        }
+    }
+
+    picked
+}
+
+fn extract_integers(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || (ch == '-' && current.is_empty()) {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if let Ok(v) = current.parse::<i64>() {
+                out.push(v);
+            }
+            current.clear();
+        }
+    }
+    if let Ok(v) = current.parse::<i64>() {
+        out.push(v);
+    }
+    out
 }
 
 async fn generate_alt_texts(r: &mut Place) -> Result<(), MyError> {
@@ -578,6 +881,7 @@ async fn run() -> Result<()> {
                 println!("rating: {}", rr.rating);
                 println!("address: {}", rr.address);
 
+                select_best_photos(&mut rr).await;
                 generate_alt_texts(&mut rr).await?;
                 upload_mstd_images(&mut rr).await?;
                 post_message(&rr).await.map_err(|e| anyhow::anyhow!(e))?;
@@ -672,5 +976,117 @@ mod tests {
         assert_eq!(rating_stars(4.0).unwrap(), "★★★★");
         assert_eq!(rating_stars(4.2).unwrap(), "★★★★☆");
         assert_eq!(rating_stars(3.7).unwrap(), "★★★☆");
+    }
+
+    #[test]
+    fn test_parse_photo_indices_keeps_llm_order() {
+        assert_eq!(
+            parse_photo_indices("[2, 0, 5, 7]", 10, 4),
+            vec![2, 0, 5, 7]
+        );
+    }
+
+    #[test]
+    fn test_parse_photo_indices_drops_invalid_and_fills() {
+        assert_eq!(
+            parse_photo_indices("[9, 3, 3, -1, 12]", 10, 4),
+            vec![9, 3, 0, 1]
+        );
+    }
+
+    #[test]
+    fn test_parse_photo_indices_extracts_from_prose() {
+        assert_eq!(
+            parse_photo_indices("Best photos: [1, 4, 6, 8].", 10, 4),
+            vec![1, 4, 6, 8]
+        );
+    }
+
+    #[test]
+    fn test_parse_photo_indices_falls_back_when_no_json() {
+        assert_eq!(
+            parse_photo_indices("The best ones are 1, 2, 3 and 4", 10, 4),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn test_parse_photo_indices_handles_small_candidates() {
+        assert_eq!(parse_photo_indices("[1]", 2, 4), vec![1, 0]);
+    }
+
+    #[test]
+    fn test_gemini_response_text_skips_thought_parts() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "thinking...", "thought": true},
+                        {"text": "[1, 2, 3, 4]"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(gemini_response_text(&resp).unwrap(), "[1, 2, 3, 4]");
+    }
+
+    #[test]
+    fn test_normalize_provider() {
+        assert_eq!(normalize_provider(""), "synthetic");
+        assert_eq!(normalize_provider("synthetic"), "synthetic");
+        assert_eq!(normalize_provider("syn"), "synthetic");
+        assert_eq!(normalize_provider("gemini"), "gemini");
+        assert_eq!(normalize_provider("google-gemini"), "gemini");
+        assert_eq!(normalize_provider("bogus"), "unknown");
+    }
+
+    #[test]
+    fn test_openai_response_text_handles_string_and_parts() {
+        let string_resp = json!({
+            "choices": [{"message": {"content": "[1, 2, 3, 4]"}}]
+        });
+        assert_eq!(openai_response_text(&string_resp).unwrap(), "[1, 2, 3, 4]");
+
+        let parts_resp = json!({
+            "choices": [{"message": {"content": [
+                {"type": "text", "text": "[2, "},
+                {"type": "text", "text": "0, 5, 7]"}
+            ]}}]
+        });
+        assert_eq!(openai_response_text(&parts_resp).unwrap(), "[2, 0, 5, 7]");
+    }
+
+    #[test]
+    fn test_openai_response_text_reports_errors() {
+        let err_resp = json!({"error": {"message": "rate limited"}});
+        assert!(openai_response_text(&err_resp).is_err());
+
+        let empty_resp = json!({
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}]
+        });
+        assert!(openai_response_text(&empty_resp).is_err());
+    }
+
+    #[test]
+    fn test_photo_selection_prompt_contains_location_details() {
+        let place = Place {
+            name: "Pho 24".to_string(),
+            address: "1 Le Loi, District 1".to_string(),
+            rating: 4.5,
+            ratings_total: 1200,
+            lat: 10.776889,
+            lng: 106.700806,
+            types: vec![
+                "restaurant".to_string(),
+                "vietnamese_restaurant".to_string(),
+            ],
+            ..Place::default()
+        };
+        let prompt = photo_selection_prompt(&place, 10);
+        assert!(prompt.contains("Pho 24"));
+        assert!(prompt.contains("1 Le Loi, District 1"));
+        assert!(prompt.contains("1200 ratings"));
+        assert!(prompt.contains("vietnamese_restaurant"));
+        assert!(prompt.contains("0 to 9"));
     }
 }
