@@ -4,16 +4,19 @@
 
 This repository contains `mstd-random-restaurant`, a single-crate Rust
 application that posts random restaurant suggestions (photos, address,
-rating) to Mastodon. It compiles to a WASI P2 WebAssembly component via
-`cargo component` and runs under `wasmtime`. No test directory exists yet;
-see Testing below.
+rating) to Mastodon. It compiles to a WASI P3 WebAssembly component, is
+composed with the `image-alt-text` and `place-random` p3 components by `wac`,
+and runs under `wasmtime`. Unit tests live in `#[cfg(test)]` modules beside
+the code; see Testing below.
 
 ## Project Structure & Module Organization
 
-- `src/main.rs` — entry point and core application logic (city selection,
-  Google Places / Gemini API calls, Mastodon posting).
+- `src/lib.rs` — entry point and core application logic (place selection
+  via the linked `place-random` component, Google Places API calls,
+  Mastodon posting).
 - `src/wasi_http.rs` — HTTP client helper built on the `wasi` bindings.
-- `src/geopoints.csv` — seed data of geo points used for random selection.
+- `wit/world.wit` — component world; imports `lachuoi:alt-text/alt` and
+  `lachuoi:place-random/place`.
 - `Cargo.toml` / `Cargo.lock` — dependencies and WASI component metadata.
 - `justfile` — task runner recipes; `sample.env` — template for required
   credentials; `Containerfile` — multi-stage build producing a scratch OCI
@@ -24,9 +27,12 @@ see Testing below.
 
 Common tasks are wrapped by `just` (run `just` or `just help` to list):
 
-- `just check` — fast type check for `wasm32-wasip2`.
-- `just build` / `just build-release` — build the component with
-  `cargo component`.
+- `just check` — fast type check for `wasm32-wasip3`.
+- `just build` / `just build-release` — build the bot component with
+  `cargo build`.
+- `just compose [debug|release]` — compose the bot with the pinned
+  `image-alt-text` and `place-random` components using `wac`.
+- `just test` — host-side unit tests.
 - `just run` / `just run-release` — build then execute under `wasmtime` with
   HTTP and network permissions enabled.
 - `just clean` — remove build artifacts.

@@ -1,4 +1,5 @@
-# Stage 1: build the bot and compose it with the image-alt-text p3 component.
+# Stage 1: build the bot and compose it with the image-alt-text and
+# place-random p3 components.
 FROM rust:latest AS builder
 
 # WASI preview 3 is nightly-only; `rust-toolchain.toml` pins the channel and
@@ -8,7 +9,8 @@ RUN rustup toolchain install nightly-2026-12-06 \
     --component rustfmt \
     --target wasm32-wasip3 --target x86_64-unknown-linux-gnu
 
-# wac links the bot with the alt-text component; just drives the recipes.
+# wac links the bot with the alt-text and place-random components; just drives
+# the recipes.
 RUN cargo install wac-cli --locked && cargo install just --locked
 
 WORKDIR /usr/src/app

@@ -1,8 +1,10 @@
 package lachuoi:mstd-random-restaurant@0.1.0;
 
 /// The bot. It imports `lachuoi:alt-text/alt` from the `image-alt-text`
-/// WASI p3 component and is composed with it by `wac` (see justfile `run`).
+/// component and `lachuoi:place-random/place` from the `place-random`
+/// component, and is composed with both by `wac` (see justfile `run`).
 world mstd-random-restaurant {
     import lachuoi:alt-text/alt@0.1.0;
+    import lachuoi:place-random/place@0.1.0;
     export wasi:cli/run@0.3.0;
 }

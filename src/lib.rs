@@ -10,7 +10,6 @@ mod wasi_http;
 
 use anyhow::Result;
 use rand::seq::IndexedRandom;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::env;
 use wasi_http::http_request;
@@ -32,18 +31,10 @@ struct Place {
     mstd_media_ids: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
-struct Geopoint {
-    lat: f64,
-    lng: f64,
-    iso2: String,
-    population: Option<i64>,
-}
-
 #[derive(thiserror::Error, Debug)]
 pub enum MyError {
-    #[error("No City Picked")]
-    NoCityPicked,
+    #[error("place-random error: {0}")]
+    PlaceRandomError(String),
     #[error("No image from google")]
     NoImageFromGoogle,
     #[error("IoError")]
@@ -105,33 +96,46 @@ async fn sleep(d: std::time::Duration) {
     wasip3::clocks::monotonic_clock::wait_for(d.as_nanos() as u64).await;
 }
 
-fn get_random_city(r: &mut Place, g: Vec<Geopoint>) -> Result<(), MyError> {
-    let mut weighted_points: Vec<Geopoint> = Vec::new();
-    let weighted_countries_env = env::var("WEIGHTED_COUNTRIES")
-        .unwrap_or_else(|_| "DE,GB,FR,ES,IT,TW,TH,VN,MX,PT,KR".to_string());
-    let weighted_countries: Vec<&str> =
-        weighted_countries_env.split(',').map(str::trim).collect();
+const DEFAULT_WEIGHTED_COUNTRIES: &str = concat!(
+    r#"{"DE":2,"GB":2,"FR":2,"ES":2,"IT":2,"TW":2,"TH":2,"VN":2,"MX":2,"#,
+    r#""PT":2,"KR":2,"CN":0,"RU":0}"#
+);
 
-    let mg = g
-        .iter()
-        .filter(|&g| g.population.unwrap_or(0) > 25000_i64)
-        .cloned()
-        .collect::<Vec<Geopoint>>();
-
-    for gp in mg {
-        weighted_points.push(gp.clone());
-        if weighted_countries.contains(&gp.iso2.as_str()) {
-            weighted_points.push(gp.clone());
-        }
+fn country_weights_json_from(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    if trimmed.starts_with('{')
+        || serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        return trimmed.to_string();
     }
 
-    match weighted_points.choose(&mut rand::rng()) {
-        Some(c) => {
-            r.lat = c.lat;
-            r.lng = c.lng;
-        }
-        None => return Err(MyError::NoCityPicked),
-    }
+    // Backward-compatible list of ISO2 codes, each treated as 2x.
+    let weights: serde_json::Map<String, Value> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(|code| (code.to_ascii_uppercase(), json!(2.0)))
+        .collect();
+    Value::Object(weights).to_string()
+}
+
+fn country_weights_json() -> String {
+    let raw = env::var("WEIGHTED_COUNTRIES")
+        .unwrap_or_else(|_| DEFAULT_WEIGHTED_COUNTRIES.to_string());
+    country_weights_json_from(&raw)
+}
+
+async fn get_random_city(r: &mut Place) -> Result<(), MyError> {
+    let weights = country_weights_json();
+    let picked =
+        lachuoi::place_random::place::get_random_place_with_weights(weights)
+            .await
+            .map_err(|e| MyError::PlaceRandomError(format!("{e:?}")))?;
+    r.lat = picked.latitude;
+    r.lng = picked.longitude;
 
     Ok(())
 }
@@ -262,8 +266,7 @@ async fn search_nearby(r: &mut Place) -> Result<()> {
         );
         // 1 second buffer between city retries.
         sleep(std::time::Duration::from_secs(1)).await;
-        let geopoints = get_geopoints()?;
-        get_random_city(r, geopoints).map_err(|e| anyhow::anyhow!(e))?;
+        get_random_city(r).await.map_err(|e| anyhow::anyhow!(e))?;
         filtered_places = ask_to_google(r).await?;
     }
 
@@ -528,23 +531,10 @@ fn rating_stars(rating: f64) -> Option<String> {
     Some(star)
 }
 
-fn get_geopoints() -> Result<Vec<Geopoint>> {
-    let pointscsv = include_str!("geopoints.csv").as_bytes();
-    let mut geopoints: Vec<Geopoint> = Vec::new();
-    let mut rdr = csv::Reader::from_reader(pointscsv);
-    for result in rdr.deserialize() {
-        let record: Geopoint = result?;
-        geopoints.push(record);
-    }
-    Ok(geopoints)
-}
-
 async fn run() -> Result<()> {
-    let geopoints = get_geopoints()?;
-
     for i in 0..10 {
         let mut rr: Place = Place::default();
-        if let Err(e) = get_random_city(&mut rr, geopoints.clone()) {
+        if let Err(e) = get_random_city(&mut rr).await {
             eprintln!("Attempt {}: Error picking city: {:?}", i + 1, e);
             continue;
         }
@@ -610,13 +600,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_get_random_city() {
-        let geopoints = get_geopoints().unwrap();
-        let mut rr: Place = Place::default();
-        let c = get_random_city(&mut rr, geopoints);
-        assert!(c.is_ok());
-        assert!(rr.lat != 0.0);
-        assert!(rr.lng != 0.0);
+    fn test_country_weights_json_from() {
+        let json = r#"{"FR":2,"US":3,"CN":0}"#;
+        assert_eq!(country_weights_json_from(json), json);
+
+        let weights: Value =
+            serde_json::from_str(&country_weights_json_from("de, GB,,fr"))
+                .unwrap();
+        assert_eq!(weights, json!({"DE": 2.0, "GB": 2.0, "FR": 2.0}));
+
+        let empty: Value =
+            serde_json::from_str(&country_weights_json_from("")).unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn test_default_country_weights() {
+        let weights: Value =
+            serde_json::from_str(DEFAULT_WEIGHTED_COUNTRIES).unwrap();
+        for code in [
+            "DE", "GB", "FR", "ES", "IT", "TW", "TH", "VN", "MX", "PT", "KR",
+        ] {
+            assert_eq!(weights[code].as_f64(), Some(2.0), "{code}");
+        }
+        assert_eq!(weights["CN"].as_f64(), Some(0.0));
+        assert_eq!(weights["RU"].as_f64(), Some(0.0));
     }
 
     #[test]

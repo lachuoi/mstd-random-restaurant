@@ -1,0 +1,42 @@
+package lachuoi:place-random@0.1.0;
+
+/// Reusable weighted random place selection interface.
+interface place {
+    /// A place row from GeoNames cities1000.txt.
+    record place {
+        geoname-id: s64,
+        name: string,
+        ascii-name: string,
+        country-code: string,
+        admin1-code: option<string>,
+        admin2-code: option<string>,
+        feature-code: string,
+        latitude: f64,
+        longitude: f64,
+        population: s64,
+        elevation: option<s32>,
+        time-zone: string,
+    }
+
+    /// Error returned when a place cannot be selected.
+    variant error {
+        failed(string),
+    }
+
+    /// Pick a random place: choose a country uniformly, then pick a place
+    /// within it weighted by population.
+    get-random-place: async func() -> result<place, error>;
+
+    /// Pick a random place using country weight factors from a JSON object
+    /// such as `{"DE": 3, "CN": 0}`. A country is chosen first by its
+    /// factor (unlisted countries use 1; 0 excludes the country), then a
+    /// place within it is picked weighted by population.
+    get-random-place-with-weights: async func(country-weights-json: string)
+        -> result<place, error>;
+}
+
+/// Exports both the reusable interface and the WASI p3 CLI command.
+world place-random {
+    include wasi:cli/command@0.3.0;
+    export place;
+}
