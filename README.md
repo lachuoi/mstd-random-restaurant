@@ -77,7 +77,7 @@ is required.
 Pinned components:
 
 -   `image-alt-text v0.1.4`, sha256 `8ecc60cef4b794e4298f6567659be8a58abf1927af6d172dee65d3958ffeee0a` (verified by `just alt-text`).
--   `place-random v0.0.3`, sha256 `e38eb3b3867f2cd77bcc2ee6d283f9a29dff0f35beef493d2cad5497f46fc83e` (verified by `just place-random`).
+-   `place-random v0.0.4`, sha256 `e6ece175e3131a390d9c7655f4da84edf9f7ae9653685f258406b73e395b9a0d` (verified by `just place-random`).
 
 ### Prerequisites
 

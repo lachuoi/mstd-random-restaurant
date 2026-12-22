@@ -21,10 +21,10 @@ alt_url := "https://github.com/lachuoi/image-alt-text/releases/download/" + alt_
 alt_sha := "8ecc60cef4b794e4298f6567659be8a58abf1927af6d172dee65d3958ffeee0a"
 
 # Pinned place-random component (see README "How the composition works").
-place_version := "v0.0.3"
+place_version := "v0.0.4"
 place_wasm := "dist/place_random-" + place_version + ".wasm"
 place_url := "https://github.com/lachuoi/place-random/releases/download/" + place_version + "/place_random.wasm"
-place_sha := "e38eb3b3867f2cd77bcc2ee6d283f9a29dff0f35beef493d2cad5497f46fc83e"
+place_sha := "e6ece175e3131a390d9c7655f4da84edf9f7ae9653685f258406b73e395b9a0d"
 
 # wasmtime flags for WASI p3 + outbound HTTPS + env.
 wt := "-S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y"
