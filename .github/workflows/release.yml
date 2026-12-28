@@ -13,6 +13,12 @@ jobs:
   assets:
     name: Build and release assets
     runs-on: "ubuntu-latest"
+    env:
+      # Precompiled .cwasm artifacts are tied to the exact Wasmtime version
+      # (Wasmtime does not guarantee compatibility across releases) as well as
+      # the target architecture. Bump both values together.
+      WASMTIME_VERSION: "52.0.1"
+      WASMTIME_SHA256: "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b"
     steps:
       - uses: actions/checkout@v2
 
@@ -42,18 +48,46 @@ jobs:
         with:
           crate: just
 
-      - name: Build + compose the p3 component
-        run: just compose release
+      - name: Install Wasmtime (for cwasm precompilation)
+        run: |
+          curl -fsSL -o /tmp/wasmtime.tar.xz \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          echo "${WASMTIME_SHA256}  /tmp/wasmtime.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/.wasmtime"
+          tar -xJf /tmp/wasmtime.tar.xz -C "$HOME/.wasmtime" --strip-components=1
+          echo "$HOME/.wasmtime" >> "$GITHUB_PATH"
+          "$HOME/.wasmtime/wasmtime" --version
+
+      - name: Build + compose + precompile the p3 component
+        run: just cwasm release
 
       - name: generate checksums
         run: |
-          sha256sum dist/mstd-random-restaurant.wasm > checksums-${{ env.RELEASE_VERSION }}.txt
+          sha256sum dist/mstd-random-restaurant.wasm dist/mstd-random-restaurant.cwasm \
+            > checksums-${{ env.RELEASE_VERSION }}.txt
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
+          body: |
+            ## Runtime requirements
+
+            ### `mstd-random-restaurant.wasm`
+            Requires **Wasmtime 48 or newer**:
+            ```sh
+            wasmtime run -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y mstd-random-restaurant.wasm
+            ```
+
+            ### `mstd-random-restaurant.cwasm`
+            Precompiled for **x86_64 Linux** with **Wasmtime ${{ env.WASMTIME_VERSION }}**. It must be run with that exact Wasmtime version:
+            ```sh
+            wasmtime run --allow-precompiled -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y mstd-random-restaurant.cwasm
+            ```
+
+            Precompiled `.cwasm` artifacts are tied to the exact Wasmtime version and target architecture. On a different Wasmtime version or platform, use the `.wasm` asset or rebuild with `just cwasm release`.
           files: |
             dist/mstd-random-restaurant.wasm
+            dist/mstd-random-restaurant.cwasm
             checksums-${{ env.RELEASE_VERSION }}.txt

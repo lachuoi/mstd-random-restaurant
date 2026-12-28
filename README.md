@@ -60,9 +60,19 @@ The project uses `just` as a task runner:
 -   `just place-random`: Fetch + sha256-verify the pinned `place-random` release into `dist/`.
 -   `just compose [debug|release]`: Build the bot and `wac plug` it with the alt-text and place-random components → `dist/mstd-random-restaurant.wasm`.
 -   `just run [debug|release]`: Compose, then run on `wasmtime -S p3 -S http`.
+-   `just cwasm [debug|release]`: Compose, then precompile the component with `wasmtime compile` → `dist/mstd-random-restaurant.cwasm`.
+-   `just run-cwasm [debug|release]`: Compose, precompile, then run the `.cwasm` with `wasmtime run --allow-precompiled`.
 -   `just test`: Host-side unit tests.
--   `just release <version>`: Tag and push a release (e.g. `just release 0.0.5`); GitHub Actions builds and uploads the wasm + checksum assets.
+-   `just release <version>`: Tag and push a release (e.g. `just release 0.0.5`); GitHub Actions builds and uploads the wasm, cwasm, and checksum assets.
 -   `just clean`: Remove build artifacts.
+
+The `.cwasm` file is not portable: Wasmtime precompiled artifacts are tied to
+the exact Wasmtime version and host architecture/CPU features used to build
+them. Regenerate it on the deployment machine after upgrading Wasmtime;
+running a mismatched `.cwasm` fails with an incompatible-artifact error.
+Release `.cwasm` assets are precompiled on x86_64 Linux with Wasmtime
+`52.0.1`; run them with that exact Wasmtime version, or rebuild locally with
+`just cwasm release`.
 
 ### How the composition works
 
